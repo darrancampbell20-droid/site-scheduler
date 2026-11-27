@@ -195,6 +195,7 @@ footer{color:var(--muted);font-size:12px;font-family:var(--mono)}
     <div class="actions">
       <button id="importBtn">Import JSON</button>
       <button id="exportBtn">Export JSON</button>
+      <button id="xlsxBtn" title="Download the week or date range on screen, plus everyone's details, as an Excel file">Export to Excel</button>
       <button id="printBtn">Print</button>
       <button id="sheetBtn" hidden title="Bring edits typed into the Scheduler sheet back into the board">Read sheet edits</button>
       <button id="saveBtn" class="primary" title="Save the board into this workbook (Ctrl+S / ⌘S)">Save</button>
@@ -787,6 +788,7 @@ $("prGo").addEventListener("click",async()=>{
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){e.preventDefault();saveFile()}});
 $("exportBtn").addEventListener("click",()=>openIO("export"));
 $("sheetBtn").addEventListener("click",readSheetEdits);
+$("xlsxBtn").addEventListener("click",exportXlsx);
 $("importBtn").addEventListener("click",()=>openIO("import"));
 $("ioClose").addEventListener("click",()=>{$("ioPanel").hidden=true});
 $("fileIn").addEventListener("change",e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{$("ioText").value=r.result};r.readAsText(f)});
@@ -973,6 +975,78 @@ async function readSheetEdits(){
   const text="Read edits from the Scheduler sheet: "+bits.join(", ");commit(ops,text);toast(text);
 }
 
+/* ---------- Export to Excel (.xlsx, no library) ---------- */
+const XLSX_W={
+  crcT:(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})(),
+  crc(b){let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=XLSX_W.crcT[(c^b[i])&255]^(c>>>8);return(c^0xFFFFFFFF)>>>0},
+  zip(files){ // stored (no compression) zip
+    const enc=new TextEncoder(),parts=[],cen=[];let off=0;
+    for(const [name,text] of files){
+      const nb=enc.encode(name),data=enc.encode(text),crc=XLSX_W.crc(data);
+      const h=new DataView(new ArrayBuffer(30));h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x0800,true);h.setUint16(8,0,true);
+      h.setUint32(14,crc,true);h.setUint32(18,data.length,true);h.setUint32(22,data.length,true);h.setUint16(26,nb.length,true);
+      parts.push(new Uint8Array(h.buffer),nb,data);
+      const c=new DataView(new ArrayBuffer(46));c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x0800,true);
+      c.setUint32(16,crc,true);c.setUint32(20,data.length,true);c.setUint32(24,data.length,true);c.setUint16(28,nb.length,true);c.setUint32(42,off,true);
+      cen.push(new Uint8Array(c.buffer),nb);off+=30+nb.length+data.length;
+    }
+    const cs=cen.reduce((a,x)=>a+x.length,0),e=new DataView(new ArrayBuffer(22));
+    e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,cs,true);e.setUint32(16,off,true);
+    return new Blob([...parts,...cen,new Uint8Array(e.buffer)],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+  },
+  x:s=>String(s??"").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])),
+  col(n){let s="";n++;while(n){const m=(n-1)%26;s=String.fromCharCode(65+m)+s;n=Math.floor((n-1)/26)}return s},
+  // rows: array of arrays of {v, s} or plain strings; styles: 0 normal,1 bold,2 header (bold+fill+border),3 bordered cell,4 title,5 muted
+  sheet(rows,widths,merges){
+    const r=rows.map((row,i)=>`<row r="${i+1}">${row.map((c,j)=>{if(c==null||c==="")return"";const o=typeof c==="object"?c:{v:c};
+      return `<c r="${XLSX_W.col(j)}${i+1}" t="inlineStr"${o.s?` s="${o.s}"`:""}><is><t xml:space="preserve">${XLSX_W.x(o.v)}</t></is></c>`}).join("")}</row>`).join("");
+    const cols=widths?`<cols>${widths.map((w,i)=>`<col min="${i+1}" max="${i+1}" width="${w}" customWidth="1"/>`).join("")}</cols>`:"";
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0"/></sheetViews>${cols}<sheetData>${r}</sheetData><pageMargins left="0.5" right="0.5" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+  },
+  book(sheets){ // [{name, xml}]
+    const ct=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((s,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`;
+    const rels=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+    const wb=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((s,i)=>`<sheet name="${XLSX_W.x(s.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets></workbook>`;
+    const wbr=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((s,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+    const st=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="15"/><name val="Calibri"/></font><font><i/><sz val="10"/><color rgb="FF5D6763"/><name val="Calibri"/></font></fonts>
+<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFE9A8"/><bgColor indexed="64"/></patternFill></fill></fills>
+<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FF999999"/></left><right style="thin"><color rgb="FF999999"/></right><top style="thin"><color rgb="FF999999"/></top><bottom style="thin"><color rgb="FF999999"/></bottom><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+    return XLSX_W.zip([["[Content_Types].xml",ct],["_rels/.rels",rels],["xl/workbook.xml",wb],["xl/_rels/workbook.xml.rels",wbr],["xl/styles.xml",st],...sheets.map((s,i)=>[`xl/worksheets/sheet${i+1}.xml`,s.xml])]);
+  }
+};
+function exportXlsx(){
+  if(!Object.keys(S.sites).length){toast("Nothing to export yet");return}
+  // reuse the print layout: all sites, the week or date range on screen, with roles and phones
+  const ids=["prAll","prDet","prNoDate","prSpan"],keep=ids.map(i=>$(i).checked);
+  $("prAll").checked=true;$("prDet").checked=false;$("prNoDate").checked=false;$("prSpan").checked=false;
+  let m;try{m=printModel()}finally{ids.forEach((i,k)=>$(i).checked=keep[k])}
+  const W=Math.max(1,...m.sections.map(s=>s.days.length)),rows=[[{v:m.title,s:4}],[{v:m.meta,s:5}],[]];
+  rows.push(m.sum.map(x=>({v:x[0],s:2})));rows.push(m.sum.map(x=>({v:String(x[1]),s:3})));rows.push([]);
+  for(const s of m.sections){
+    rows.push([{v:s.site+"   ·   "+s.sub,s:1}]);
+    rows.push(s.days.map(d=>({v:d.name+(d.sub?" ("+d.sub+")":""),s:2})));
+    const n=Math.max(1,...s.cols.map(c=>c.length));
+    for(let i=0;i<n;i++)rows.push(s.cols.map(c=>({v:c[i]?c[i].name+(c[i].over?" *":""):"",s:3})).map(c=>c.v?c:{v:" ",s:3}));
+    if(s.off.length)rows.push([{v:"Off this week: "+s.off.join(", "),s:5}]);
+    rows.push([]);
+  }
+  if(m.anyOver)rows.push([{v:"* moved for that week only",s:5}]);
+  const ppl=sitesSorted().flatMap(s=>Object.values(S.people).filter(p=>p.site===s.id).sort((a,b)=>(a.order||0)-(b.order||0)));
+  const prow=[[{v:"Site",s:2},{v:"Name",s:2},{v:"Role",s:2},{v:"Phone",s:2},{v:"Usual day",s:2},{v:"This week",s:2},{v:"Notes",s:2}]]
+    .concat(ppl.map(p=>[S.sites[p.site]?.name,p.name,p.role,p.phone,p.start,dayOf(p)===p.start?"":(dayOf(p)==="Off"?"Off / on leave":dayOf(p)),p.notes].map(v=>({v:v||" ",s:3}))));
+  const blob=XLSX_W.book([
+    {name:"Schedule",xml:XLSX_W.sheet(rows,Array.from({length:Math.max(W,m.sum.length)},()=>W>5?18:24))},
+    {name:"People",xml:XLSX_W.sheet(prow,[16,22,16,15,12,14,40])}
+  ]);
+  const {from}=prPeriod(),name=`site-schedule-${view==="range"?iso(rFrom)+"-to-"+iso(rTo):"week-"+iso(from)}.xlsx`;
+  const u=URL.createObjectURL(blob),a=document.createElement("a");a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),3000);
+  toast("Downloaded "+name);
+}
+
 /* ---------- boot ---------- */
 const toMap=snap=>{const o={};snap.docs.forEach(d=>{o[d.id]={id:d.id,...d.data()}});return o};
 function subOver(){
@@ -995,7 +1069,7 @@ render();
   try{db=c?.use?await c.use("db"):null}catch(e){db=null}
   try{user=c?.use?await c.use("user"):null}catch(e){user=null}
   try{dl=c?.use?await c.use("downloads"):null}catch(e){dl=null}
-  if(!db){await XL.ready();$("sheetBtn").hidden=!XL.ok;return startLocal()}
+  if(!db){await XL.ready();$("sheetBtn").hidden=!XL.ok;$("xlsxBtn").hidden=XL.ok;return startLocal()}
   myId=user?await user.id():null;
   const cw=user?await user.can("data.write"):null;if(cw===false)canWrite=false;
   mode="live";site=pref("site");
